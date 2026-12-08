@@ -462,7 +462,7 @@ async function fetchPage(cursor = null, reset = false) {
   }
 
   try {
-    const params = new URLSearchParams({ limit: "1000" });
+    const params = new URLSearchParams({ limit: "48" });
     if (cursor) params.set("cursor", cursor);
     const response = await fetch(`/api/videos?${params.toString()}`, { headers: { accept: "application/json" } });
     const payload = await response.json();
