@@ -1,6 +1,6 @@
 const JSON_HEADERS = {
   "content-type": "application/json; charset=utf-8",
-  "cache-control": "public, max-age=60, s-maxage=120",
+  "cache-control": "public, max-age=30, stale-while-revalidate=120",
   "x-content-type-options": "nosniff"
 };
 
@@ -36,7 +36,7 @@ export default {
 
       const cursor = url.searchParams.get("cursor") || undefined;
       const prefix = url.searchParams.get("prefix") || undefined;
-      const limitParam = Number(url.searchParams.get("limit") || 1000);
+      const limitParam = Number(url.searchParams.get("limit") || 48);
       const limit = Math.min(Math.max(Number.isFinite(limitParam) ? limitParam : 1000, 1), 1000);
 
       try {
