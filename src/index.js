@@ -37,7 +37,7 @@ export default {
       const cursor = url.searchParams.get("cursor") || undefined;
       const prefix = url.searchParams.get("prefix") || undefined;
       const limitParam = Number(url.searchParams.get("limit") || 48);
-      const limit = Math.min(Math.max(Number.isFinite(limitParam) ? limitParam : 1000, 1), 1000);
+      const limit = Math.min(Math.max(Number.isFinite(limitParam) ? limitParam : 48, 1), 100);
 
       try {
         const listed = await env.MOVIES.list({
