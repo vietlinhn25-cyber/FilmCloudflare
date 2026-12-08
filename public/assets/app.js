@@ -1,3 +1,6 @@
+const POSTER_CONCURRENCY = 4;
+const POSTER_TIMEOUT = 20000;
+
 const state = {
   videos: [],
   cursor: null,
@@ -6,18 +9,26 @@ const state = {
   filter: "all",
   query: "",
   mediaInfo: new Map(),
-  thumbnailDb: null
+  thumbnailDb: null,
+  corsOk: false,
+  corsProbe: null,
+  corsSettled: false,
+  pendingPosters: new Set()
 };
 
 const grid = document.getElementById("videoGrid");
-const countEl = document.getElementById("movieCount");
-const statusEl = document.getElementById("syncStatus");
 const resultLabel = document.getElementById("resultLabel");
 const loadMoreBtn = document.getElementById("loadMoreBtn");
 const errorPanel = document.getElementById("errorPanel");
 const modal = document.getElementById("playerModal");
 const player = document.getElementById("videoPlayer");
+const posterQueue = { active: 0, pending: [] };
+const activePosters = new Set();
+const hoverMedia = window.matchMedia("(hover: hover) and (pointer: fine)");
 let posterObserver = null;
+let activePreview = null;
+let previewTimer = 0;
+let searchTimer = 0;
 
 function formatSize(bytes) {
   if (!Number.isFinite(bytes)) return "MP4";
@@ -55,32 +66,6 @@ function visibleVideos() {
   return list;
 }
 
-function applyMediaInfo(video, card) {
-  const info = state.mediaInfo.get(thumbnailCacheKey(video));
-  if (!info) return;
-  const duration = card.querySelector(".duration-badge");
-  const image = card.querySelector(".poster-image");
-  if (duration) duration.textContent = formatDuration(info.duration);
-  if (image && info.thumbnail) {
-    image.src = info.thumbnail;
-    image.hidden = false;
-    card.querySelector(".poster").classList.add("has-thumbnail");
-  }
-}
-
-function createPosterObserver() {
-  if (posterObserver) posterObserver.disconnect();
-  posterObserver = new IntersectionObserver((entries) => {
-    entries.forEach((entry) => {
-      if (!entry.isIntersecting) return;
-      const card = entry.target;
-      posterObserver.unobserve(card);
-      const video = card._filmVideo;
-      if (video) loadVideoPreview(video, card);
-    });
-  }, { rootMargin: "260px 0px" });
-}
-
 function thumbnailCacheKey(video) {
   return `${video.key}:${video.etag || ""}`;
 }
@@ -102,16 +87,6 @@ function openThumbnailDB() {
   return state.thumbnailDb;
 }
 
-async function getCachedThumbnail(id) {
-  const db = await openThumbnailDB();
-  if (!db) return null;
-  return new Promise((resolve) => {
-    const request = db.transaction("thumbnails", "readonly").objectStore("thumbnails").get(id);
-    request.onsuccess = () => resolve(request.result || null);
-    request.onerror = () => resolve(null);
-  });
-}
-
 async function saveCachedThumbnail(id, info) {
   const db = await openThumbnailDB();
   if (!db || !info.thumbnail) return;
@@ -123,88 +98,277 @@ async function saveCachedThumbnail(id, info) {
   }
 }
 
-function loadVideoPreview(videoData, card) {
+/* Reuse a cached JPEG when available; otherwise the <video> poster stays visible. */
+function applyMediaInfo(videoData, card) {
+  const info = state.mediaInfo.get(thumbnailCacheKey(videoData));
+  if (!info) return;
+  const poster = card.querySelector(".poster");
+  const frame = card.querySelector(".poster-video");
+  const duration = card.querySelector(".duration-badge");
+  if (duration && Number.isFinite(info.duration)) duration.textContent = formatDuration(info.duration);
+  if (!poster || !frame || !info.thumbnail) return;
+
+  let image = poster.querySelector(".poster-image");
+  if (!image) {
+    image = document.createElement("img");
+    image.className = "poster-image";
+    image.alt = "";
+    image.decoding = "async";
+    poster.prepend(image);
+  }
+  if (image.getAttribute("src") !== info.thumbnail) image.src = info.thumbnail;
+  image.hidden = false;
+  frame.hidden = true;
+  poster.classList.add("has-poster");
+  poster.classList.remove("poster-failed");
+}
+
+function detachVideo(element) {
+  if (!element) return;
+  try {
+    element.pause();
+    element.removeAttribute("src");
+    element.load();
+  } catch {
+    // Detaching is best effort: the card may already be removed from the document.
+  }
+}
+
+function captureFrame(element) {
+  try {
+    if (!element.videoWidth || !element.videoHeight) return null;
+    const width = 640;
+    const height = Math.max(1, Math.round(width * element.videoHeight / element.videoWidth));
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext("2d", { alpha: false });
+    context.drawImage(element, 0, 0, width, height);
+    return canvas.toDataURL("image/jpeg", 0.82);
+  } catch {
+    // Reading the canvas needs CORS on the R2 public host; the <video> poster is enough without it.
+    return null;
+  }
+}
+
+function createPosterObserver() {
+  if (posterObserver) posterObserver.disconnect();
+  posterObserver = new IntersectionObserver((entries) => {
+    entries.forEach((entry) => {
+      if (!entry.isIntersecting) return;
+      const card = entry.target;
+      posterObserver.unobserve(card);
+      requestPoster(card._filmVideo, card);
+    });
+  }, { rootMargin: "260px 0px" });
+}
+
+function pumpPosterQueue() {
+  // Wait for the one-time CORS answer (capped at 1.5s) so every element gets a consistent crossOrigin.
+  if (state.corsProbe && !state.corsSettled) {
+    state.corsProbe.then(() => {
+      state.corsSettled = true;
+      pumpPosterQueue();
+    });
+    return;
+  }
+  while (posterQueue.active < POSTER_CONCURRENCY && posterQueue.pending.length) {
+    const job = posterQueue.pending.shift();
+    if (!job.card.isConnected) {
+      state.pendingPosters.delete(thumbnailCacheKey(job.videoData));
+      continue;
+    }
+    posterQueue.active += 1;
+    startPosterLoad(job, () => {
+      posterQueue.active = Math.max(0, posterQueue.active - 1);
+      pumpPosterQueue();
+    });
+  }
+}
+
+function requestPoster(videoData, card) {
+  if (!videoData || !card.isConnected) return;
   const cacheId = thumbnailCacheKey(videoData);
   const cached = state.mediaInfo.get(cacheId);
-  if (cached) {
+  if (cached?.thumbnail) {
     applyMediaInfo(videoData, card);
     return;
   }
+  if (state.pendingPosters.has(cacheId)) return;
+  state.pendingPosters.add(cacheId);
+  posterQueue.pending.push({ videoData, card });
+  pumpPosterQueue();
+}
 
-  let finished = false;
-  const probe = document.createElement("video");
-  probe.crossOrigin = "anonymous";
-  probe.preload = "auto";
-  probe.muted = true;
-  probe.playsInline = true;
+/* One <video preload="metadata" src="...#t=1"> per card: no canvas, no CORS needed for the frame. */
+function startPosterLoad(job, done) {
+  const { videoData, card } = job;
+  const cacheId = thumbnailCacheKey(videoData);
+  const poster = card.querySelector(".poster");
+  const element = card.querySelector(".poster-video");
+  const duration = card.querySelector(".duration-badge");
+  let settled = false;
+  let slotReleased = false;
+  let idleRequested = false;
+  let retried = false;
+  let timeoutTimer = 0;
+  let idleTimer = 0;
 
-  const finish = (duration = NaN, thumbnail = null) => {
-    if (finished) return;
-    finished = true;
-    clearTimeout(timeout);
-    const info = { duration, thumbnail };
-    state.mediaInfo.set(cacheId, info);
-    if (card.isConnected) applyMediaInfo(videoData, card);
-    if (thumbnail) saveCachedThumbnail(cacheId, info);
-    probe.pause();
-    probe.removeAttribute("src");
-    probe.load();
+  const releaseSlot = () => {
+    if (slotReleased) return;
+    slotReleased = true;
+    clearTimeout(idleTimer);
+    activePosters.delete(cancel);
+    state.pendingPosters.delete(cacheId);
+    done();
   };
 
-  const timeout = setTimeout(() => finish(probe.duration), 20000);
-
-  getCachedThumbnail(cacheId).then((saved) => {
-    if (finished) return;
-    if (saved?.thumbnail) {
-      finish(saved.duration, saved.thumbnail);
+  /* Keep the slot until the element stops fetching: the queue then really caps
+     how many videos download at once, not just how many jobs were started. */
+  const releaseWhenIdle = () => {
+    if (slotReleased || idleRequested) return;
+    idleRequested = true;
+    if (element.networkState === 1) {
+      releaseSlot();
       return;
     }
+    idleTimer = setTimeout(releaseSlot, 2500);
+    element.addEventListener("suspend", releaseSlot, { once: true });
+    // The frame is already painted, so stop pulling more bytes for the poster.
+    try {
+      element.preload = "none";
+    } catch {
+      // Older engines may reject preload changes mid-load; the idle timeout still frees the slot.
+    }
+  };
 
-    probe.addEventListener("loadedmetadata", () => {
-      const duration = probe.duration;
-      if (!Number.isFinite(duration) || duration <= 0) {
-        finish(duration);
-        return;
-      }
-      const seekTo = Math.min(Math.max(duration * 0.10, 0.5), 3, Math.max(duration - 0.1, 0));
-      probe.addEventListener("seeked", () => {
-        let thumbnail = null;
-        try {
-          if (!probe.videoWidth || !probe.videoHeight) throw new Error("No video frame available");
-          const width = 640;
-          const height = Math.max(1, Math.round(width * probe.videoHeight / probe.videoWidth));
-          const canvas = document.createElement("canvas");
-          canvas.width = width;
-          canvas.height = height;
-          const context = canvas.getContext("2d", { alpha: false });
-          context.drawImage(probe, 0, 0, width, height);
-          thumbnail = canvas.toDataURL("image/jpeg", 0.82);
-        } catch {
-          // Canvas extraction requires the R2 public host to allow this site through CORS.
-        }
-        finish(duration, thumbnail);
-      }, { once: true });
-      try {
-        probe.currentTime = seekTo;
-      } catch {
-        finish(duration);
-      }
-    }, { once: true });
+  const cancel = () => {
+    if (slotReleased) return;
+    settled = true;
+    clearTimeout(timeoutTimer);
+    detachVideo(element);
+    releaseSlot();
+  };
 
-    probe.addEventListener("error", () => finish(probe.duration), { once: true });
-    probe.src = videoData.url;
-    probe.load();
-  }).catch(() => {
-    probe.src = videoData.url;
-    probe.load();
+  const settle = (seconds, thumbnail) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timeoutTimer);
+    if (card.isConnected) {
+      const info = { duration: Number.isFinite(seconds) ? seconds : NaN, thumbnail: thumbnail || null };
+      if (duration && !Number.isFinite(info.duration)) duration.textContent = "—:—";
+      state.mediaInfo.set(cacheId, info);
+      applyMediaInfo(videoData, card);
+      if (info.thumbnail) saveCachedThumbnail(cacheId, info);
+    }
+    if (thumbnail) {
+      detachVideo(element);
+      releaseSlot();
+      return;
+    }
+    releaseWhenIdle();
+  };
+
+  if (!poster || !element) {
+    cancel();
+    return;
+  }
+
+  activePosters.add(cancel);
+  timeoutTimer = setTimeout(() => settle(element.duration, null), POSTER_TIMEOUT);
+
+  element.addEventListener("loadedmetadata", () => {
+    if (duration) duration.textContent = formatDuration(element.duration);
+  }, { once: true });
+
+  element.addEventListener("loadeddata", () => {
+    poster.classList.add("has-poster");
+    poster.classList.remove("poster-failed");
+    if (!state.corsOk) settle(element.duration, null);
+  }, { once: true });
+
+  element.addEventListener("seeked", () => {
+    poster.classList.add("has-poster");
+    poster.classList.remove("poster-failed");
+    settle(element.duration, state.corsOk ? captureFrame(element) : null);
+  }, { once: true });
+
+  const onError = () => {
+    if (!retried && element.getAttribute("crossorigin") !== null) {
+      retried = true;
+      element.removeAttribute("crossorigin");
+      element.src = `${videoData.url}#t=1`;
+      element.load();
+      return;
+    }
+    element.removeEventListener("error", onError);
+    poster.classList.add("poster-failed");
+    poster.classList.remove("has-poster");
+    element.hidden = true;
+    if (duration) duration.textContent = "—:—";
+    settle(NaN, null);
+  };
+  element.addEventListener("error", onError);
+
+  if (state.corsOk) element.crossOrigin = "anonymous";
+  element.src = `${videoData.url}#t=1`;
+  element.load();
+}
+
+/* Start the first screen right away instead of waiting for a scroll event. */
+function primeVisiblePosters() {
+  const limit = window.innerHeight + 260;
+  grid.querySelectorAll(".video-card").forEach((card) => {
+    if (card.getBoundingClientRect().top < limit) requestPoster(card._filmVideo, card);
   });
+}
+
+function resetPosterQueue() {
+  posterQueue.pending = [];
+  state.pendingPosters.clear();
+  activePosters.forEach((cancel) => cancel());
+  activePosters.clear();
+  posterQueue.active = 0;
+  stopHoverPreview();
+}
+
+function startHoverPreview(card) {
+  if (!hoverMedia.matches) return;
+  const element = card.querySelector(".poster-video");
+  if (!element || element.hidden || element.readyState < 2) return;
+  stopHoverPreview();
+  try {
+    element.currentTime = 0;
+  } catch {
+    // Seeking before the media is seekable is fine to skip.
+  }
+  element.play().catch(() => {});
+  activePreview = element;
+}
+
+function stopHoverPreview() {
+  clearTimeout(previewTimer);
+  if (!activePreview) return;
+  const element = activePreview;
+  activePreview = null;
+  element.pause();
+  try {
+    element.currentTime = 1;
+  } catch {
+    // Ignore: the element may have been detached by a re-render.
+  }
+}
+
+function scheduleHoverPreview(card) {
+  clearTimeout(previewTimer);
+  previewTimer = setTimeout(() => startHoverPreview(card), 420);
 }
 
 function render() {
   const list = visibleVideos();
-  countEl.textContent = state.videos.length.toLocaleString("vi-VN");
   resultLabel.textContent = `${list.length.toLocaleString("vi-VN")} video hiển thị`;
   loadMoreBtn.hidden = !state.hasMore || Boolean(state.query);
+  resetPosterQueue();
   createPosterObserver();
   grid.innerHTML = "";
 
@@ -223,11 +387,15 @@ function render() {
 
     const poster = document.createElement("div");
     poster.className = "poster";
-    const image = document.createElement("img");
-    image.className = "poster-image";
-    image.alt = "";
-    image.loading = "lazy";
-    image.hidden = true;
+    const frame = document.createElement("video");
+    frame.className = "poster-video";
+    frame.muted = true;
+    frame.playsInline = true;
+    frame.preload = "metadata";
+    frame.setAttribute("muted", "");
+    frame.setAttribute("playsinline", "");
+    frame.setAttribute("aria-hidden", "true");
+    frame.tabIndex = -1;
     const tag = document.createElement("span");
     tag.className = "poster-tag";
     tag.textContent = "MP4 · R2";
@@ -240,7 +408,7 @@ function render() {
     const duration = document.createElement("span");
     duration.className = "duration-badge";
     duration.textContent = "…";
-    poster.append(image, tag, symbol, play, duration);
+    poster.append(frame, tag, symbol, play, duration);
 
     const info = document.createElement("div");
     info.className = "card-info";
@@ -267,11 +435,16 @@ function render() {
         open();
       }
     });
+    if (hoverMedia.matches) {
+      card.addEventListener("mouseenter", () => scheduleHoverPreview(card));
+      card.addEventListener("mouseleave", stopHoverPreview);
+    }
     fragment.append(card);
     applyMediaInfo(video, card);
     posterObserver.observe(card);
   });
   grid.append(fragment);
+  primeVisiblePosters();
 }
 
 async function fetchPage(cursor = null, reset = false) {
@@ -298,12 +471,11 @@ async function fetchPage(cursor = null, reset = false) {
     state.videos.push(...payload.videos);
     state.cursor = payload.cursor;
     state.hasMore = Boolean(payload.truncated && payload.cursor);
-    statusEl.textContent = "Đã đồng bộ";
-    statusEl.style.color = "#65d9a7";
+    // Start the one-time CORS probe before rendering: the promise exists immediately,
+    // so queued posters wait for its answer instead of loading without crossOrigin.
+    probeCors(state.videos[0]?.url);
     render();
   } catch (error) {
-    statusEl.textContent = "Lỗi kết nối";
-    statusEl.style.color = "#ff9da8";
     errorPanel.hidden = false;
     errorPanel.textContent = `Không thể tải thư viện: ${error.message}\n\nKiểm tra R2 binding MOVIES, bucket lol và Worker deployment.`;
     if (!state.videos.length) grid.innerHTML = `<div class="empty-state">Không thể kết nối thư viện R2. Vui lòng thử làm mới.</div>`;
@@ -314,9 +486,27 @@ async function fetchPage(cursor = null, reset = false) {
   }
 }
 
+/* HEAD probe: a resolved request proves the R2 host allows this origin, so the canvas path can be used.
+   Awaiting it once (with a short cap) keeps every poster element's crossOrigin decision consistent. */
+function probeCors(url) {
+  if (!url || !("fetch" in window)) return Promise.resolve(false);
+  if (state.corsProbe) return state.corsProbe;
+  state.corsProbe = new Promise((resolve) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1500);
+    fetch(url, { method: "HEAD", mode: "cors", signal: controller.signal })
+      .then(() => { state.corsOk = true; })
+      .catch(() => { state.corsOk = false; })
+      .finally(() => {
+        clearTimeout(timer);
+        resolve(state.corsOk);
+      });
+  });
+  return state.corsProbe;
+}
+
 function openPlayer(video) {
   document.getElementById("playerTitle").textContent = video.title;
-  player.crossOrigin = "anonymous";
   player.src = video.url;
   document.getElementById("openOriginal").href = video.url;
   modal.hidden = false;
@@ -347,8 +537,12 @@ document.addEventListener("keydown", (event) => {
 document.getElementById("refreshBtn").addEventListener("click", () => fetchPage(null, true));
 loadMoreBtn.addEventListener("click", () => state.cursor && fetchPage(state.cursor));
 document.getElementById("searchInput").addEventListener("input", (event) => {
-  state.query = event.target.value.trim();
-  render();
+  clearTimeout(searchTimer);
+  const value = event.target.value.trim();
+  searchTimer = setTimeout(() => {
+    state.query = value;
+    render();
+  }, 120);
 });
 document.getElementById("filters").addEventListener("click", (event) => {
   const button = event.target.closest("[data-filter]");
@@ -364,4 +558,23 @@ document.addEventListener("keydown", (event) => {
   }
 });
 document.getElementById("year").textContent = new Date().getFullYear();
-fetchPage(null, true);
+
+/* Warm the in-memory map from IndexedDB first so cached JPEGs apply on the very first render. */
+async function warmThumbnailCache() {
+  const db = await openThumbnailDB();
+  if (!db) return;
+  const cached = await new Promise((resolve) => {
+    try {
+      const request = db.transaction("thumbnails", "readonly").objectStore("thumbnails").getAll();
+      request.onsuccess = () => resolve(request.result || []);
+      request.onerror = () => resolve([]);
+    } catch {
+      resolve([]);
+    }
+  });
+  cached.forEach((entry) => {
+    if (entry?.thumbnail) state.mediaInfo.set(entry.id, { duration: entry.duration, thumbnail: entry.thumbnail });
+  });
+}
+
+warmThumbnailCache().catch(() => {}).then(() => fetchPage(null, true));

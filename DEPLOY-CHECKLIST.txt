@@ -6,9 +6,41 @@ FILMCLOUDFLARE DEPLOYMENT CHECKLIST
 [ ] Add CLOUDFLARE_ACCOUNT_ID as a GitHub Actions secret.
 [ ] Confirm the Worker R2 binding MOVIES points to bucket lol.
 [ ] Confirm PUBLIC_R2_BASE_URL matches the current bucket public endpoint.
+[ ] Enable CORS on the lol bucket (manual step, see below).
 [ ] Run GitHub Actions workflow: Deploy FilmCloudflare.
 [ ] Open /api/health on the deployed workers.dev URL.
 [ ] Open /api/videos and confirm MP4 keys are returned.
 [ ] Open the homepage and test a video on desktop/mobile.
+
+CORS ON THE lol BUCKET (MANUAL STEP OUTSIDE THE CODE)
+
+Without CORS the site still renders every poster from the MP4 first frame,
+but the page cannot read the video frames into a canvas to build and cache
+JPEG thumbnails. Enable CORS once, in the dashboard:
+
+  1. Cloudflare Dashboard -> R2 -> bucket "lol"
+  2. Settings -> CORS policy -> Add CORS policy
+  3. Paste the policy below and save.
+
+[
+  {
+    "AllowedOrigins": [
+      "https://filmcloudflare.vietlinhn25.workers.dev",
+      "https://hexsave.com"
+    ],
+    "AllowedMethods": ["GET", "HEAD"],
+    "AllowedHeaders": ["Range", "Content-Type"],
+    "ExposeHeaders": ["Content-Range", "Content-Length", "Accept-Ranges", "ETag"],
+    "MaxAgeSeconds": 86400
+  }
+]
+
+Notes:
+  - This cannot be done from wrangler.jsonc or the Worker code; it is a
+    bucket-level setting in the Cloudflare Dashboard.
+  - Add any extra custom domain to AllowedOrigins before using it.
+  - AllowedHeaders must include Range so seeking and first-frame loading work.
+  - Verify with: curl -I -H "Origin: https://hexsave.com" <video-url>
+    A CORS-enabled bucket returns access-control-allow-origin in the response.
 
 Never commit API tokens or secrets.
