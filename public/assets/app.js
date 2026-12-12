@@ -578,3 +578,123 @@ async function warmThumbnailCache() {
 }
 
 warmThumbnailCache().catch(() => {}).then(() => fetchPage(null, true));
+
+
+/* Independent image library backed by the private R2 bucket "picture". */
+const imageState = { items: [], cursor: null, hasMore: false, loading: false, query: "" };
+const imageGrid = document.getElementById("imageGrid");
+const imageResultLabel = document.getElementById("imageResultLabel");
+const loadMoreImagesBtn = document.getElementById("loadMoreImagesBtn");
+const imageErrorPanel = document.getElementById("imageErrorPanel");
+const imageViewer = document.getElementById("imageViewer");
+const imageViewerImage = document.getElementById("imageViewerImage");
+const imageViewerCaption = document.getElementById("imageViewerCaption");
+
+function renderImages() {
+  const q = imageState.query.toLocaleLowerCase();
+  const items = imageState.items.filter((item) => `${item.title} ${item.key}`.toLocaleLowerCase().includes(q));
+  imageResultLabel.textContent = `${items.length.toLocaleString("vi-VN")} hình ảnh hiển thị`;
+  loadMoreImagesBtn.hidden = !imageState.hasMore || Boolean(q);
+  imageGrid.innerHTML = "";
+  if (!items.length) {
+    imageGrid.innerHTML = `<div class="empty-state">${imageState.items.length ? "Không tìm thấy hình ảnh phù hợp." : "Bucket picture hiện chưa có hình ảnh được hỗ trợ (JPG, PNG, GIF, WebP, AVIF, BMP)."}</div>`;
+    return;
+  }
+  const fragment = document.createDocumentFragment();
+  items.forEach((item) => {
+    const card = document.createElement("article");
+    card.className = "image-card";
+    card.tabIndex = 0;
+    card.setAttribute("role", "button");
+    card.setAttribute("aria-label", `Xem hình ảnh ${item.title}`);
+    const image = document.createElement("img");
+    image.src = item.url;
+    image.alt = item.title;
+    image.loading = "lazy";
+    image.decoding = "async";
+    image.addEventListener("error", () => { image.alt = "Không thể tải hình ảnh"; card.classList.add("image-load-failed"); });
+    const info = document.createElement("div");
+    info.className = "image-card-info";
+    const title = document.createElement("h3");
+    title.className = "image-card-title";
+    title.textContent = item.title;
+    title.title = item.key;
+    const meta = document.createElement("div");
+    meta.className = "image-card-meta";
+    const size = document.createElement("span");
+    size.textContent = formatSize(item.size);
+    const date = document.createElement("span");
+    date.textContent = safeDate(item.uploaded);
+    meta.append(size, date);
+    info.append(title, meta);
+    card.append(image, info);
+    const open = () => openImageViewer(item);
+    card.addEventListener("click", open);
+    card.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") { event.preventDefault(); open(); }
+    });
+    fragment.append(card);
+  });
+  imageGrid.append(fragment);
+}
+
+async function fetchImages(cursor = null, reset = false) {
+  if (imageState.loading) return;
+  imageState.loading = true;
+  imageErrorPanel.hidden = true;
+  if (reset) {
+    imageState.items = [];
+    imageState.cursor = null;
+    imageState.hasMore = false;
+    imageGrid.innerHTML = '<div class="loading-card"><div class="spinner"></div><span>Đang đồng bộ hình ảnh từ R2…</span></div>';
+  } else {
+    loadMoreImagesBtn.disabled = true;
+    loadMoreImagesBtn.textContent = "Đang tải…";
+  }
+  try {
+    const params = new URLSearchParams({ limit: "60" });
+    if (cursor) params.set("cursor", cursor);
+    const response = await fetch(`/api/images?${params.toString()}`, { headers: { accept: "application/json" } });
+    const payload = await response.json();
+    if (!response.ok) throw new Error(payload.detail || payload.error || `HTTP ${response.status}`);
+    imageState.items.push(...payload.images);
+    imageState.cursor = payload.cursor;
+    imageState.hasMore = Boolean(payload.truncated && payload.cursor);
+    renderImages();
+  } catch (error) {
+    imageErrorPanel.hidden = false;
+    imageErrorPanel.textContent = `Không thể tải kho hình ảnh: ${error.message}\\n\\nKiểm tra R2 binding PICTURES và bucket picture.`;
+    if (!imageState.items.length) imageGrid.innerHTML = '<div class="empty-state">Không thể kết nối kho hình ảnh R2. Vui lòng thử làm mới.</div>';
+  } finally {
+    imageState.loading = false;
+    loadMoreImagesBtn.disabled = false;
+    loadMoreImagesBtn.innerHTML = 'Tải thêm hình ảnh <span>↓</span>';
+  }
+}
+
+function openImageViewer(item) {
+  imageViewerImage.src = item.url;
+  imageViewerImage.alt = item.title;
+  imageViewerCaption.textContent = item.title;
+  imageViewer.hidden = false;
+  document.body.style.overflow = "hidden";
+}
+function closeImageViewer() {
+  imageViewer.hidden = true;
+  imageViewerImage.removeAttribute("src");
+  document.body.style.overflow = "";
+}
+document.getElementById("closeImageViewer").addEventListener("click", closeImageViewer);
+imageViewer.addEventListener("click", (event) => {
+  if (event.target.dataset.closeImage === "true") closeImageViewer();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !imageViewer.hidden) closeImageViewer();
+});
+document.getElementById("refreshImagesBtn").addEventListener("click", () => fetchImages(null, true));
+loadMoreImagesBtn.addEventListener("click", () => imageState.cursor && fetchImages(imageState.cursor));
+document.getElementById("imageSearchInput").addEventListener("input", (event) => {
+  imageState.query = event.target.value.trim();
+  renderImages();
+});
+fetchImages(null, true);
