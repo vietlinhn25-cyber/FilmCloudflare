@@ -15,7 +15,7 @@
     <a class="brand" href="/" aria-label="FilmCloudflare home">
       <span class="brand-mark">F</span><span>FILM<span class="brand-light">CLOUDFLARE</span></span>
     </a>
-    <nav><a class="active" href="#library">Thư viện</a></nav>
+    <nav><a class="active" href="#library">Video</a><a href="#pictures">Hình ảnh</a></nav>
     <div class="top-actions"><span class="live-dot"></span><span class="status-label">R2 LIBRARY</span><button class="icon-button" id="refreshBtn" title="Làm mới danh sách" aria-label="Làm mới">↻</button></div>
   </header>
 
@@ -31,6 +31,17 @@
       <div class="load-more-wrap"><button class="secondary-button" id="loadMoreBtn" hidden>Tải thêm video <span>↓</span></button></div>
       <div class="error-panel" id="errorPanel" hidden></div>
     </section>
+
+    <section class="library-section picture-section" id="pictures">
+      <div class="section-heading">
+        <div><div class="eyebrow">YOUR PHOTO COLLECTION</div><h2>Kho <span>hình ảnh</span></h2><p class="section-subtitle">Hình ảnh được đồng bộ trực tiếp từ bucket R2 <b>picture</b>.</p></div>
+        <div class="search-wrap"><span>⌕</span><input id="imageSearchInput" type="search" placeholder="Tìm tên hình ảnh..." autocomplete="off"></div>
+      </div>
+      <div class="toolbar"><span id="imageResultLabel">Đang tải kho hình ảnh…</span><button class="filter" id="refreshImagesBtn" type="button">↻ Làm mới</button></div>
+      <div class="image-grid" id="imageGrid"><div class="loading-card"><div class="spinner"></div><span>Đang đồng bộ hình ảnh từ R2…</span></div></div>
+      <div class="load-more-wrap"><button class="secondary-button" id="loadMoreImagesBtn" hidden>Tải thêm hình ảnh <span>↓</span></button></div>
+      <div class="error-panel" id="imageErrorPanel" hidden></div>
+    </section>
   </main>
 
   <footer><a class="brand footer-brand" href="#"><span class="brand-mark">F</span><span>FILM<span class="brand-light">CLOUDFLARE</span></span></a><span>POWERED BY CLOUDFLARE WORKERS + R2</span><span>© <span id="year"></span> FILMCLOUDFLARE</span></footer>
@@ -42,6 +53,10 @@
       <video id="videoPlayer" controls playsinline preload="metadata"></video>
       <div class="player-footer"><span>STREAMING FROM CLOUDFLARE R2</span><a id="openOriginal" href="#" target="_blank" rel="noopener">Mở video gốc ↗</a></div>
     </div>
+  </div>
+  <div class="image-viewer" id="imageViewer" hidden>
+    <div class="image-viewer-backdrop" data-close-image="true"></div>
+    <div class="image-viewer-shell"><button class="close-button" id="closeImageViewer" aria-label="Đóng">×</button><img id="imageViewerImage" alt=""><div class="image-viewer-caption" id="imageViewerCaption"></div></div>
   </div>
   <script src="/assets/app.js" defer></script>
 </body>
